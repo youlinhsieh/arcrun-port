@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -62,6 +63,10 @@ func startSupervisor() {
 		appLog("尚未連上知識庫（沒有 %s），同步引擎先不啟動", cfg)
 		return
 	}
+	if c, lerr := loadCfg(); lerr == nil && c.noAccounts() {
+		appLog("沒有任何知識庫帳號，同步引擎先不啟動")
+		return
+	}
 	sup = supervisor.New(bin, cfg)
 	sup.ArgPrefix = collectorArgPrefix() // 同一支執行檔，換身分跑
 	// 🔴 2026-08-06：每次狀態變成 Error 都寫進 app.log。
@@ -88,6 +93,10 @@ func startSupervisor() {
 // appLog 把 App 層的關鍵事件寫進 ~/.arcrun-rag/app.log。
 // 沒有這個，「為什麼沒同步」就只能用猜的（leo 這次就卡在這）。
 func appLog(format string, args ...any) {
+	// 🔴 inkstone/arcrun-rag#387：資料夾不存在就先建。以前這裡直接開檔，全新用戶第一次啟動時
+	//    ~/.arcrun-rag 還不存在 ⇒ OpenFile 失敗 ⇒ 靜默 return ⇒ **第一次啟動什麼紀錄都沒有**。
+	//    Microsoft Store 審核回報「一開就當掉、錯誤訊息 NA」時，我們就是因此查不到任何證據。
+	_ = os.MkdirAll(appDir(), 0o755)
 	f, err := os.OpenFile(filepath.Join(appDir(), "app.log"),
 		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -112,6 +121,11 @@ func restartWatch() {
 	}
 	sup.Stop()
 	if _, err := os.Stat(configPath()); err == nil {
+		// inkstone/arcrun-rag#401：帳號全被移除後不再拉起 collector（沒帳號它只會一直 exit 2）
+		if c, lerr := loadCfg(); lerr == nil && c.noAccounts() {
+			appLog("沒有任何知識庫帳號，同步引擎先不啟動")
+			return
+		}
 		sup.Start()
 	}
 }
@@ -231,4 +245,14 @@ func collectorSyncing() bool {
 		return false
 	}
 	return sup.Status().State == supervisor.StateSyncing
+}
+
+// noAccounts＝設定裡一個知識庫帳號都沒有（新制 accounts 空，且也沒有舊制頂層 cypher_url）。
+// 舊制單帳號 config 沒有 accounts 陣列、但 collector 讀得懂，不能被當成「沒帳號」。
+func (c *directConfig) noAccounts() bool {
+	if len(c.Accounts) > 0 {
+		return false
+	}
+	u, _ := c.raw["cypher_url"].(string)
+	return strings.TrimSpace(u) == ""
 }
