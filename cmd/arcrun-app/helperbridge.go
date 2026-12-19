@@ -28,6 +28,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"net/url"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -49,7 +50,6 @@ type bridgeHost interface {
 	// v1.1（#418 第 17 則）
 	openLogs() error
 	reveal(path string) error                                    // 在 Finder／檔案總管裡選取這個檔
-	reportStall(fingerprint string) error                        // 使用者在 Portal 按「同意通報」＝同意寄出
 	confirmRemoveFolder(accIdx int, path string, purge *bool) error // 原生確認框後才移除
 	applyUpdate() error
 	checkUpdate() // #424：查→下載→換版（結果走下一份快照的 helper.update.phase）
@@ -59,6 +59,20 @@ type bridgeHost interface {
 	forcedIncludes(root string) []string                  // 這個監看根目前手動收進來的層
 	reportFile(accIdx int, root, rel string) error        // 使用者按「回報」＝同意寄出
 	reportedFiles(accIdx int) []string                    // 這個帳號已回報過的出錯檔（root|rel）
+	// #430：舊原生面板有、改成 Portal 後少掉的動作。只接到既有入口後面，Portal 不多長按鈕
+	// （規格：InkStoneCo system-dev/design/20261210-小幫手功能清單與落點/spec.md）。
+	confirmErrors(accIdx int) error                   // #446：問題卡「同意通報」＝全部出錯收在一個框給看、同意就一次寄
+	confirmStall(fingerprint string) error            // 「同意通報」後：原生框先給看內容，再選通報／不通報
+	refreshUsage(accIdx int)                          // 重新問雲端用量（accIdx<0＝全部）
+	confirmRemoveAccount(accIdx int) (bool, error)    // 原生確認框後停掉這個帳號的同步；false＝取消
+	connectLogin(url, email, password string) error   // Portal 已驗過的帳密交給小幫手背景連線
+	// #435：設計稿上傳面板的「暫停／繼續」
+	pauseSync() error
+	resumeSync() error
+	// #430：求救頁「匯出診斷檔」標題（小幫手視窗裡才可按）→ 系統存檔框；回傳存檔路徑，取消回空字串
+	exportDiagnostics() (string, error)
+	// #463：Portal 在小幫手 webview 裡按「開新分頁」的連結不會有反應，交給小幫手用系統瀏覽器開
+	openURL(u string)
 }
 
 type incoming struct {
@@ -72,6 +86,37 @@ type incoming struct {
 	PurgeCloud    *bool  `json:"purge_cloud"` // remove-folder：Portal 已問過就帶；不帶＝小幫手的確認框自己問
 	Node          string `json:"node"`        // include-node／exclude-node：該層 path（相對監看根，同 nodes[].path）
 	Rel           string `json:"rel"`         // report-file：error_items[].rel
+	URL           string `json:"url"`         // connect-login／open-url
+	Email         string `json:"email"`       // connect-login
+	Password      string `json:"password"`    // connect-login（只在這一刻換設定，不落檔）
+}
+
+// helperResultMsg：只有「結果要讓人知道、下一份快照又看不出來」的動作才回（移除帳號被拒、背景連線失敗的原因）。
+type helperResultMsg struct {
+	Type   string `json:"type"` // arcrun:helper-result
+	V      int    `json:"v"`
+	Action string `json:"action"`
+	OK     bool   `json:"ok"`
+	Msg    string `json:"msg,omitempty"`
+}
+
+func sendResult(h bridgeHost, action string, ok bool, msg string) {
+	h.send(helperResultMsg{Type: "arcrun:helper-result", V: helperProtoV, Action: action, OK: ok, Msg: msg})
+}
+
+// errLine：錯誤原因給畫面一行（最多 60 字）。
+func errLine(err error, fallback string) string {
+	if err == nil {
+		return fallback
+	}
+	r := []rune(strings.TrimSpace(err.Error()))
+	if len(r) == 0 {
+		return fallback
+	}
+	if len(r) > 60 {
+		r = r[:60]
+	}
+	return string(r)
 }
 
 // accountIdxForOrigin 找出 origin 對應的帳號；沒給 origin 用 fallback。找不到回 -1。
@@ -241,9 +286,73 @@ func handleHelperAction(h bridgeHost, cfg *directConfig, currentIdx int, m incom
 				if m.Stall != "" && s.Label != m.Stall {
 					continue
 				}
-				_ = h.reportStall(s.Fingerprint)
+				_ = h.confirmStall(s.Fingerprint) // #430：先給看內容，再選通報／不通報（直接 ReportStall 會因沒看過預覽被拒）
 			}
 			h.send(buildHelperStatus(h.status()))
+		}()
+	case "report-errors":
+		if idx < 0 {
+			return
+		}
+		go func() {
+			_ = h.confirmErrors(idx)
+			h.send(buildHelperStatus(h.status()))
+		}()
+	case "pause", "resume":
+		act := m.Action
+		go func() {
+			if act == "pause" {
+				_ = h.pauseSync()
+			} else {
+				_ = h.resumeSync()
+			}
+			h.send(buildHelperStatus(h.status()))
+		}()
+	case "refresh-usage":
+		go func() {
+			h.refreshUsage(idx)
+			h.send(buildHelperStatus(h.status()))
+		}()
+	case "remove-account":
+		i := accountIdxForOrigin(cfg, m.AccountOrigin, -1) // 一定要指名帳號，不回退成目前這個
+		if i < 0 {
+			return
+		}
+		go func() {
+			done, err := h.confirmRemoveAccount(i)
+			if err != nil {
+				sendResult(h, m.Action, false, errLine(err, "小幫手沒停掉這個帳號"))
+				return
+			}
+			if done {
+				h.send(buildHelperStatus(h.status()))
+			}
+		}()
+	case "export-diagnostics":
+		go func() {
+			p, err := h.exportDiagnostics()
+			switch {
+			case err != nil:
+				sendResult(h, m.Action, false, errLine(err, "小幫手沒匯出"))
+			case p != "":
+				sendResult(h, m.Action, true, "已存到 "+p)
+			} // 取消存檔框＝什麼都不說
+		}()
+	case "open-url":
+		// #463：只放行 http／https，別的 scheme（file:、javascript: 等）一律不開
+		if u := externalURL(m.URL); u != "" {
+			h.openURL(u)
+		}
+	case "connect-login":
+		if strings.TrimSpace(m.URL) == "" || strings.TrimSpace(m.Email) == "" || m.Password == "" {
+			return
+		}
+		go func() {
+			err := h.connectLogin(m.URL, m.Email, m.Password)
+			h.send(buildHelperStatus(h.status()))
+			if err != nil {
+				sendResult(h, m.Action, false, errLine(err, "小幫手沒連上"))
+			}
 		}()
 	}
 }
@@ -473,4 +582,13 @@ func (b *HelperBridge) Post(raw string) {
 		return
 	}
 	b.app.handleLoaderMessage(raw)
+}
+
+// externalURL 回傳可以交給系統瀏覽器開的網址（只收 http／https、要有主機）；不合格回空字串（#463）。
+func externalURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return ""
+	}
+	return u.String()
 }

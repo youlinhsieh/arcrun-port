@@ -145,6 +145,13 @@ type helperAccount struct {
 	Usage    *UIUsage       `json:"usage,omitempty"` // 用量儀表（碼表）整份：各計費項、已用／上限、重置、每分鐘增量、方案
 }
 
+// helperNotify＝這台電腦的小幫手有沒有在推系統通知、最近推過哪些事（#436）。
+// Portal（Web Push，Arcrun#646）看它避免對同一件事再推一次；key 與 notify.go 的 notifyItem.Key 同一套。
+type helperNotify struct {
+	Native bool     `json:"native"`
+	Keys   []string `json:"keys,omitempty"`
+}
+
 type helperInfo struct {
 	Version string   `json:"version"`
 	State   string   `json:"state"` // ok|paused|offline|error
@@ -153,6 +160,7 @@ type helperInfo struct {
 	EngineTrouble bool           `json:"engine_trouble,omitempty"` // 狀態列「!」：同步引擎需要處理
 	Skipped       *helperSkipped `json:"skipped,omitempty"`
 	Update        *helperUpdate  `json:"update,omitempty"`
+	Notify        *helperNotify  `json:"notify,omitempty"` // #436
 }
 
 // helperUpdateReady 讓測試換掉「有沒有新版備妥」的來源。
@@ -167,14 +175,16 @@ type helperStatusMsg struct {
 
 // helperCaps 是小幫手真的做得到的本機動作。沒列的動作 Portal 會把按鈕灰掉。
 //
-// 不列 pause／resume：同步引擎沒有「暫停」這個動作，列了就是假的。
+// pause／resume（#435）：暫停＝停掉同步引擎並記住，繼續＝照常拉起（pause.go）。
 // connect-account：約定 v1 以外加的動作（沒有帳號／憑證失效時由小幫手開連線畫面）。
 // local-app：小幫手在、橋通，本機才能用的雲地 App 才有人接（沒開小幫手時 Portal 自己灰掉並說明）。
 // v1.1（#418 第 17 則）：open-logs／open-errors／report-stall／remove-folder／restart-update／folder-tree，
 // 每一個都在 helperbridge.go 接好才列。
+// open-url（#463）：Portal 裡開新分頁的連結交給系統瀏覽器（webview 本身開不了新視窗）。
 var helperCaps = []string{"pick-folder", "open-folder", "retry", "connect-account", "local-app",
 	"open-logs", "open-errors", "report-stall", "remove-folder", "restart-update", "folder-tree",
-	"include-node", "exclude-node", "report-file", "check-update", "account-login"}
+	"include-node", "exclude-node", "report-file", "check-update", "account-login",
+	"refresh-usage", "remove-account", "connect-login", "pause", "resume", "export-diagnostics", "report-errors", "open-url"} // #430（export-diagnostics＝求救頁既有「匯出診斷檔」標題，#430 第 18 則）
 
 // folderID 由資料夾路徑得到穩定 id（id 只在本機對回路徑）。
 func folderID(path string) string {
@@ -203,9 +213,13 @@ func buildHelperStatus(st UIState) helperStatusMsg {
 		msg.Helper.State = "error"
 		msg.Helper.EngineTrouble = true
 	}
+	if st.Paused {
+		msg.Helper.State = "paused"
+	}
 	if sk := st.Skipped; sk != nil {
 		msg.Helper.Skipped = &helperSkipped{Title: sk.Title, Count: len(sk.Files) + sk.More}
 	}
+	msg.Helper.Notify = notifyForSnapshot()
 	if helperUpdateReady() {
 		msg.Helper.Update = &helperUpdate{Ready: true}
 	}
@@ -222,7 +236,8 @@ func buildHelperStatus(st UIState) helperStatusMsg {
 			State:   "ok",
 			Folders: []helperFolder{},
 		}
-		if a.Trouble != nil || a.State == "fixable" || a.State == "unsolvable" {
+		// #428：a.Trouble＝「自動重試中」的份數，會自己好，不算帳號出錯（以前算，面板就先紅字再自己變好）。
+		if a.State == "fixable" || a.State == "unsolvable" {
 			ha.State = "error"
 		}
 		up := helperUpload{State: "idle"}
@@ -236,6 +251,9 @@ func buildHelperStatus(st UIState) helperStatusMsg {
 			up.State = "uploading"
 		case up.Failed > 0:
 			up.State = "error"
+		}
+		if st.Paused {
+			up.State = "paused"
 		}
 		ha.Upload = up
 		for _, f := range a.Folders {

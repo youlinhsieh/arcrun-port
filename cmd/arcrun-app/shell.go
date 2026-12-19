@@ -9,7 +9,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -320,7 +319,8 @@ func (a *App) startStatusLoop() {
 			func() {
 				defer func() { _ = recover() }()
 				st := a.GetState()
-				updateTrayStatus(trayLinesFor(st, updateReady()))
+				updateTrayStatus(trayLinesFor(st))
+				a.notifyTick(st) // #436：要用戶動手的事 ⇒ 系統通知（沒有新事＝只做記憶體內比對）
 				a.pushStatus(false)
 			}()
 		}
@@ -328,6 +328,3 @@ func (a *App) startStatusLoop() {
 }
 
 func beginQuitStarted() bool { return quitting.Load() }
-
-// helperErr 讓測試與日誌好看。
-func helperErr(format string, args ...any) error { return fmt.Errorf(format, args...) }

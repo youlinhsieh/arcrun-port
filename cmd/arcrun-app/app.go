@@ -62,9 +62,9 @@ func syncNowSignal() string { return filepath.Join(appDir(), "sync-now") }
 // ── config 結構（欄位與 collector/direct.go 的 DirectConfig 對齊）──
 
 type accountCfg struct {
-	InstanceName string   `json:"instance_name,omitempty"`
-	Email        string   `json:"email,omitempty"`
-	CypherURL    string   `json:"cypher_url"`
+	InstanceName string `json:"instance_name,omitempty"`
+	Email        string `json:"email,omitempty"`
+	CypherURL    string `json:"cypher_url"`
 	// PortalURL＝這個帳號的「網頁（Portal）」網址，只有企業私有雲才會有（網頁與 API 不同埠，例：:8080 與 :8081）。
 	// 雲端帳號靠網址規則換算，不存。App 端獨有的欄位（collector 讀 config 時忽略）。
 	// inkstone/arcrun-rag#389：以前「開啟知識庫網頁」一律用 https://＋API 位址換算，私有雲會開到 https://主機:8081。
@@ -123,6 +123,7 @@ type syncStatus struct {
 	// 不重新定義結構，避免兩邊的欄位定義漂移。
 	Progress         collector.SyncProgress     `json:"progress"`
 	FailureBreakdown collector.FailureBreakdown `json:"failure_breakdown"`
+	FileTimings      []collector.FileTiming     `json:"file_timings,omitempty"` // #458 ④
 	// t215（2026-08-08）：per-account 雲端版本狀態——collector.AccountSyncStatus 已經是
 	// GetState 要的形狀（含 t215 新欄位 CloudUpdateKnown/CloudUpdateStale/CloudLatest），
 	// 直接原樣接住，不重新定義一份會漂移的結構。key = instanceHostOf(cypher_url)
@@ -369,13 +370,15 @@ type UIFolder struct {
 	Why      string `json:"why,omitempty"`
 	N        int    `json:"n,omitempty"`
 	Reported bool   `json:"reported,omitempty"`
+	// NeedLogin＝這個帳號沒有任何同步憑證，要重新登入才會動（#436：系統通知用；畫面不讀它）。
+	NeedLogin bool `json:"needLogin,omitempty"`
 }
 type UIAccount struct {
-	Name    string     `json:"name"`
-	Host    string     `json:"host"`
+	Name string `json:"name"`
+	Host string `json:"host"`
 	// PortalURL＝私有雲帳號的網頁網址（雲端帳號空字串，畫面照舊用網址規則換算）。inkstone/arcrun-rag#389
-	PortalURL string `json:"portalUrl,omitempty"`
-	Folders []UIFolder `json:"folders"`
+	PortalURL string     `json:"portalUrl,omitempty"`
+	Folders   []UIFolder `json:"folders"`
 	// t215（2026-08-08，leo：「在每個知識庫上顯示是否要更新，如果要，加開啓 install 頁的
 	// 連結」）——一個使用者可能連著不只一個知識庫，之前只有小幫手自己的版本會提示更新，
 	// 每個知識庫各自的雲端版本完全沒有畫面。判準與 portal 版本卡同一套
@@ -412,6 +415,13 @@ type UIAccount struct {
 	Why      string `json:"why,omitempty"`
 	N        int    `json:"n,omitempty"`
 	Reported bool   `json:"reported,omitempty"`
+	// NeedLogin＝這個帳號沒有任何同步憑證，要重新登入才會動（#436：系統通知用；畫面不讀它）。
+	NeedLogin bool `json:"needLogin,omitempty"`
+}
+
+// accountNeedsLogin：這個帳號手上沒有任何同步憑證（新舊兩種都沒有），要重新登入才會動。
+func accountNeedsLogin(a accountCfg) bool {
+	return strings.TrimSpace(a.KbdbKey) == "" && strings.TrimSpace(a.APIKey) == ""
 }
 
 // UIBattery＝一個知識庫旁邊「今天剩多少用量」的表示。判準全在雲端（battery.state），這裡只轉成畫面用的字。
@@ -600,9 +610,11 @@ type UIState struct {
 	Skipped    *UISkipped  `json:"skipped"` // 讀不了的檔（沒有就是 null，前端不畫）
 	// EngineTrouble＝同步引擎有問題（沒在跑／一直啟動失敗）⇒ 前端才長出「回報問題」卡。
 	// 沒事時不顯示，避免把「哪裡看 log」變成常駐噪音。
-	EngineTrouble bool       `json:"engineTrouble"`
-	Progress      UIProgress `json:"progress"` // 首頁「你的檔案」那行（t210）
-	LogFolder     string     `json:"logFolder"`
+	EngineTrouble bool `json:"engineTrouble"`
+	// Paused＝使用者按了「暫停」（#435）。暫停中引擎不在跑是使用者要的，不算 EngineTrouble。
+	Paused    bool       `json:"paused"`
+	Progress  UIProgress `json:"progress"` // 首頁「你的檔案」那行（t210）
+	LogFolder string     `json:"logFolder"`
 	// Quota＝「今天的 AI 額度用完了」那張卡（P8，2026-08-09）。
 	//
 	// 🔴 存在理由：collector 這半（quota.go）2026-08-07 就把 leo 定的三句話
@@ -860,8 +872,10 @@ func (a *App) GetState() UIState {
 	alive := collectorAlive()
 	qn := pickQuotaNotice(sync, time.Now())
 	reports := loadStallReports()
+	helpSt := helpStore()
 	for i, acc := range cfg.Accounts {
-		ui := UIAccount{Name: accountName(acc), Host: shortHost(acc.CypherURL), Email: acc.Email, PortalURL: acc.PortalURL}
+		ui := UIAccount{Name: accountName(acc), Host: shortHost(acc.CypherURL), Email: acc.Email, PortalURL: acc.PortalURL,
+			NeedLogin: accountNeedsLogin(acc)}
 		var folderP []collector.SyncProgress
 		var folderKnown []bool
 		for _, f := range acc.WatchFolders {
@@ -934,14 +948,14 @@ func (a *App) GetState() UIState {
 		}
 		ao := activityOf(activityIn{P: sum, Known: anyKnown, Alive: alive, Blocked: blocked, SentHour: sentH})
 		ui.State, ui.Why, ui.N = ao.State, ao.Why, ao.N
-		_, ui.Reported = reports[problemKey(ui.Host, "")]
+		ui.Reported = scopeReported(reports, helpSt, ui.Host, "", time.Now())
 		for k := range ui.Folders {
 			if ui.Folders[k].Retiring || k >= len(folderP) {
 				continue
 			}
 			fo := activityOf(activityIn{P: folderP[k], Known: folderKnown[k], Alive: alive, Blocked: blocked, SentHour: sentH})
 			ui.Folders[k].State, ui.Folders[k].Why, ui.Folders[k].N = fo.State, fo.Why, fo.N
-			_, ui.Folders[k].Reported = reports[problemKey(ui.Host, ui.Folders[k].Path)]
+			ui.Folders[k].Reported = scopeReported(reports, helpSt, ui.Host, ui.Folders[k].Path, time.Now())
 		}
 		st.Accounts = append(st.Accounts, ui)
 	}
@@ -972,7 +986,8 @@ func (a *App) GetState() UIState {
 	st.QuotaMeter = sync.QuotaMeter // #209：常駐用量表（collector 已算好，這裡不重算）
 	// 引擎有問題才把「回報問題」卡叫出來（含記錄檔路徑）。
 	// 沒事時不顯示——否則「哪裡看 log」會變成常駐噪音，真出事時反而沒人看。
-	st.EngineTrouble = !collectorAlive()
+	st.Paused = syncPaused()
+	st.EngineTrouble = !collectorAlive() && !st.Paused
 	st.LogFolder = appDir()
 	applyDismissals(&st) // c18340：已關閉／已回報的警示不再亮，重開 App 仍不亮
 	compactUI(&st)       // 字數預算：回給前端的字串一律收進預算（textbudget.go）
@@ -1024,6 +1039,9 @@ func describeStatus(s syncStatus) (syncing bool, big, sub string) {
 			sub += "詳細訊息請看記錄檔 app.log。"
 		}
 		return false, "同步引擎一直啟動失敗", sub
+	}
+	if syncPaused() && !collectorAlive() {
+		return false, "已暫停", "按「繼續」就會接著同步。"
 	}
 	if !collectorAlive() {
 		msg, n, _ := collectorFailure()
